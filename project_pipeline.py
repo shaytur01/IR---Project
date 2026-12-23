@@ -67,7 +67,61 @@ def normalize_locations(index):
 
 
 def read_index(folder):
-    return normalize_locations(InvertedIndex.read_index(str(folder), "index"))
+    from inverted_index_gcp import BLOCK_SIZE
+
+    folder = Path(folder)
+
+    index = normalize_locations(
+        InvertedIndex.read_index(str(folder), "index")
+    )
+
+    # Validate only the downloaded body index
+    if folder.name != "body":
+        return index
+
+    if not (folder / ".complete").exists():
+        return index
+
+    file_sizes = {}
+
+    for file in folder.glob("*.bin"):
+        file_sizes[file.name] = file.stat().st_size
+
+    invalid_terms = []
+
+    # Check whether each posting list has enough bytes
+    for token, locations in index.posting_locs.items():
+        remaining = index.df[token] * TUPLE_SIZE
+        valid = True
+
+        for filename, offset in locations:
+            if filename not in file_sizes:
+                raise FileNotFoundError(filename)
+
+            if offset < 0 or offset >= BLOCK_SIZE:
+                valid = False
+                break
+
+            required = min(remaining, BLOCK_SIZE - offset)
+
+            if file_sizes[filename] - offset < required:
+                valid = False
+                break
+
+            remaining -= required
+
+        if not valid or remaining != 0:
+            invalid_terms.append(token)
+
+    # Remove incomplete posting lists
+    for token in invalid_terms:
+        index.df.pop(token, None)
+        index.posting_locs.pop(token, None)
+        index.term_total.pop(token, None)
+
+    print("Invalid body terms removed:", len(invalid_terms))
+
+    return index
 
 
 def download_blob(bucket, name, destination):
