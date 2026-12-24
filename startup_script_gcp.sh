@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-APP_USER="YOUR_ACCOUNT_NAME_HERE" # same as GOOGLE_ACCOUNT_NAME in run_frontend_in_gcp.sh (without the @post.bgu.ac.il or @gmail.com part)
+APP_USER="tot10012000" # same as GOOGLE_ACCOUNT_NAME in run_frontend_in_gcp.sh (without the @post.bgu.ac.il or @gmail.com part)
 APP_HOME="/home/${APP_USER}"
 VENV_DIR="${APP_HOME}/venv"
 
@@ -24,4 +24,5 @@ pip install \
   'pandas' \
   'google-cloud-storage' \
   'numpy>=1.23.2,<3'
+python -m nltk.downloader stopwords
 "

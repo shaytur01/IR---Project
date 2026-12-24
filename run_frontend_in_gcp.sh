@@ -1,9 +1,9 @@
 INSTANCE_NAME="instance-1"
 REGION=us-central1
 ZONE=us-central1-c
-PROJECT_NAME="YOUR_PROJECT_NAME_HERE"
+PROJECT_NAME="information-retrieval-516411"
 IP_NAME="$PROJECT_NAME-ip"
-GOOGLE_ACCOUNT_NAME="YOUR_ACCOUNT_NAME_HERE" # without the @post.bgu.ac.il or @gmail.com part
+GOOGLE_ACCOUNT_NAME="tot10012000" # without the @post.bgu.ac.il or @gmail.com part
 
 # 0. Install Cloud SDK on your local machine or using Could Shell
 # check that you have a proper active account listed
@@ -29,7 +29,11 @@ gcloud compute firewall-rules create default-allow-http-8080 \
 # 3. Create the instance. Change to a larger instance (larger than e2-micro) as needed.
 gcloud compute instances create $INSTANCE_NAME \
   --zone=$ZONE \
-  --machine-type=e2-micro \
+  --machine-type=e2-highmem-2 \
+  --boot-disk-size=30GB \
+  --boot-disk-type=pd-balanced \
+  --image-family=debian-12 \
+  --image-project=debian-cloud \
   --network-interface=address=$INSTANCE_IP,network-tier=PREMIUM,subnet=default \
   --metadata-from-file startup-script=startup_script_gcp.sh \
   --scopes=https://www.googleapis.com/auth/cloud-platform \
@@ -44,7 +48,7 @@ gcloud compute instances tail-serial-port-output $INSTANCE_NAME --zone $ZONE
 gcloud compute instances list --filter="name=$INSTANCE_NAME" --format="table(name,status,zone,EXTERNAL_IP)"
 
 # 4. Secure copy your app to the VM (assume search_frontend.py is available in the current directory)
-gcloud compute scp ./search_frontend.py \
+gcloud compute scp ./search_frontend.py ./project_pipeline.py ./inverted_index_gcp.py \
   ${GOOGLE_ACCOUNT_NAME}@${INSTANCE_NAME}:/home/${GOOGLE_ACCOUNT_NAME} \
   --zone ${ZONE}
 
@@ -61,17 +65,19 @@ gcloud compute ssh $GOOGLE_ACCOUNT_NAME@$INSTANCE_NAME --zone $ZONE
 # PY
 
 # 7. Run the server
-nohup ~/venv/bin/python ~/search_frontend.py > ~/frontend.log 2>&1 &
+~/venv/bin/python ~/project_pipeline.py restore --root ~/ir_project_data --bucket information-retrieval-516411-bucket --project information-retrieval-516411
+
+nohup ~/venv/bin/python ~/project_pipeline.py serve --root ~/ir_project_data --port 8080 > ~/frontend.log 2>&1 &
 
 # 8. Start querying
 curl "http://127.0.0.1:8080/search?query=hello"
 
 ################################################################################
 # Clean up commands to undo the above set up and avoid unnecessary charges
-gcloud compute instances delete -q $INSTANCE_NAME
+# gcloud compute instances delete -q $INSTANCE_NAME
 # make sure there are no lingering instances
-gcloud compute instances list
-delete firewall rule
-gcloud compute firewall-rules delete -q default-allow-http-8080
-delete external addresses
-gcloud compute addresses delete -q $IP_NAME --region $REGION
+# gcloud compute instances list
+# delete firewall rule
+# gcloud compute firewall-rules delete -q default-allow-http-8080
+# delete external addresses
+# gcloud compute addresses delete -q $IP_NAME --region $REGION
