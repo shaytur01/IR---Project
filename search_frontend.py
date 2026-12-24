@@ -76,6 +76,9 @@ ANCHOR_WEIGHT = 0.35
 PR_WEIGHT = 0.10
 PV_WEIGHT = 0.10
 MAX_RESULTS = 100
+# Start in equivalence mode. Change only after comparing on the real corpus.
+CANDIDATE_LIMIT = 100
+USE_TITLE_SIGNALS = False
 
 # Initialize once before starting Flask. IDs in these mappings are integers.
 body_index = None
@@ -118,6 +121,7 @@ def configure_search(*, titles, body, norms, num_docs, body_dir=".",
     ANCHOR_INDEX_BASE_DIR = anchor_dir
     pagerank_scores = pagerank
     wid2pv = pageviews
+    prepare_arrays()
 
 
 def iter_postings(index, base_dir, token):
@@ -273,9 +277,168 @@ def top_results(scores):
     return results
 
 
-def rerank_with_popularity(candidates, scores):
+# The two arrays are document metadata, never answers to past queries.
+# They are built once by configure_search and shared read-only across searches.
+POSTING_DTYPE = np.dtype([("id", ">u4"), ("tf", ">u2")])
+_doc_ids = None
+_norms = None
+
+
+def prepare_arrays():
+    """Map sparse Wikipedia IDs to consecutive positions, sorted by ID."""
+    global _doc_ids, _norms
+    ids = np.fromiter(id_to_title, dtype=np.int64, count=len(id_to_title))
+    ids.sort()
+
+    # A document without a norm can still match in title or anchor.
+    def iter_norms():
+        for doc_id in ids:
+            yield body_doc_norms.get(int(doc_id), 0.0)
+
+    norms = np.fromiter(iter_norms(), dtype=np.float64, count=len(ids))
+    _doc_ids = ids
+    _norms = norms
+
+
+def read_records(index, directory, token):
+    """Read one list in the staff six-byte posting format, without Python tuples."""
+    if not hasattr(index, "posting_locs"):
+        postings = index.read_a_posting_list(directory, token)
+        return np.fromiter(postings, dtype=POSTING_DTYPE)
+
+    locations = index.posting_locs.get(token)
+    if not locations:
+        return np.empty(0, dtype=POSTING_DTYPE)
+
+    from inverted_index_gcp import MultiFileReader
+    size = index.df[token] * POSTING_DTYPE.itemsize
+    with closing(MultiFileReader(directory)) as reader:
+        data = reader.read(locations, size)
+    if len(data) != size:
+        raise IOError(f"Incomplete posting list for {token!r}")
+    return np.frombuffer(data, dtype=POSTING_DTYPE)
+
+
+def posting_positions(index, directory, token):
+    """Skip links to pages outside the corpus, without mixing up nearby IDs."""
+    records = read_records(index, directory, token)
+    ids = records["id"]
+    positions = np.searchsorted(_doc_ids, ids)
+    if len(positions) == 0:
+        return positions, records
+
+    valid = positions < len(_doc_ids)
+    if not valid.all():
+        positions = positions[valid]
+        records = records[valid]
+    matches = _doc_ids[positions] == records["id"]
+    if not matches.all():
+        positions = positions[matches]
+        records = records[matches]
+    return positions, records
+
+
+def add_body(scores, query_tf):
+    """Same raw TF, log10 IDF and cosine normalization as version 2."""
+    query_norm_squared = 0.0
+    for token, count in query_tf.items():
+        df = body_index.df.get(token, 0)
+        if not df:
+            continue
+        idf = tfidf_weight(1, df, NUM_DOCS)
+        if idf == 0:
+            continue
+        query_weight = count * idf
+        query_norm_squared += query_weight ** 2
+        positions, records = posting_positions(body_index, BODY_INDEX_BASE_DIR, token)
+        contribution = records["tf"].astype(np.float64) * (query_weight * idf)
+        np.add.at(scores, positions, contribution)
+
+    if query_norm_squared == 0:
+        return
+
+    # Work only on matching rows. Empty norms must not produce NaN or infinity.
+    active = np.flatnonzero(scores)
+    denominator = math.sqrt(query_norm_squared) * _norms[active]
+    valid = denominator > 0
+    scores[active[~valid]] = 0.0
+    active = active[valid]
+    if len(active):
+        scores[active] /= denominator[valid]
+        best = scores[active].max()
+        if best > 0:
+            scores[active] *= BODY_WEIGHT / best
+
+
+def add_field(scores, terms, index, directory, weight):
+    """Award each distinct matching term one vote in the given field."""
+    if index is None or weight <= 0:
+        return
+    for token in terms:
+        positions, _ = posting_positions(index, directory, token)
+        np.add.at(scores, positions, weight / len(terms))
+
+
+def best_candidates(scores, limit):
+    """Pick the strongest matches. Positions already follow increasing IDs."""
+    active = np.flatnonzero(scores > 0)
+    if len(active) > limit:
+        values = scores[active]
+        boundary = len(values) - limit
+        cutoff = np.partition(values, boundary)[boundary]
+        above = active[values > cutoff]
+        tied = active[values == cutoff]
+        remaining = limit - len(above)
+        active = np.concatenate((above, tied[:remaining]))
+
+    order = np.lexsort((active, -scores[active]))
+    candidates = []
+    relevance = {}
+    for position in active[order]:
+        doc_id = int(_doc_ids[position])
+        candidates.append((str(doc_id), id_to_title[doc_id]))
+        relevance[doc_id] = float(scores[position])
+    return candidates, relevance
+
+
+def title_adjustment(title, query_words, query_pairs, normalized_query):
+    """Experimental title evidence for /search only. No special query names."""
+    normalized_title = " ".join(title.casefold().split())
+    # Compare the full text here so that removing stopwords cannot create
+    # an artificial exact match between different titles.
+    if normalized_title == normalized_query:
+        return 0.15
+
+    bonus = 0.0
+    if query_pairs:
+        words = tokenize(title)
+        title_pairs = set(zip(words, words[1:]))
+        overlap = len(query_pairs.intersection(title_pairs))
+        bonus = 0.08 * overlap / len(query_pairs)
+
+    # A user explicitly seeking a disambiguation page should still find it.
+    if normalized_title.endswith("(disambiguation)") and "disambiguation" not in query_words:
+        bonus -= 0.08
+    return bonus
+
+
+def ranked_search(query, query_tf):
+    """Search locally with a new score array on every request."""
+    scores = np.zeros(len(_doc_ids), dtype=np.float64)
+    if BODY_WEIGHT > 0:
+        add_body(scores, query_tf)
+    terms = query_tf.keys()
+    add_field(scores, terms, title_index, TITLE_INDEX_BASE_DIR, TITLE_WEIGHT)
+    add_field(scores, terms, anchor_index, ANCHOR_INDEX_BASE_DIR, ANCHOR_WEIGHT)
+
+    candidates, relevance = best_candidates(scores, CANDIDATE_LIMIT)
+    ranked = rerank_with_popularity(candidates, relevance, query)
+    return ranked[:MAX_RESULTS]
+
+
+def rerank_with_popularity(candidates, scores, query):
     """Reorder the top text matches using log-scaled PageRank and pageviews."""
-    if not candidates or (PR_WEIGHT == 0 and PV_WEIGHT == 0):
+    if not candidates or (not USE_TITLE_SIGNALS and PR_WEIGHT == 0 and PV_WEIGHT == 0):
         return candidates
 
     # Keep the text ranking when optional popularity data is unavailable.
@@ -296,6 +459,11 @@ def rerank_with_popularity(candidates, scores):
     max_pv = max(row[4] for row in rows) or 1
     relevance_weight = 1 - PR_WEIGHT - PV_WEIGHT
 
+    if USE_TITLE_SIGNALS:
+        query_words = tokenize(query)
+        query_pairs = set(zip(query_words, query_words[1:]))
+        normalized_query = " ".join(query.casefold().split())
+
     ranked = []
     for doc_id, title, relevance, pr, pv in rows:
         score = (
@@ -303,6 +471,8 @@ def rerank_with_popularity(candidates, scores):
             + PR_WEIGHT * pr / max_pr
             + PV_WEIGHT * pv / max_pv
         )
+        if USE_TITLE_SIGNALS:
+            score += title_adjustment(title, query_words, query_pairs, normalized_query)
         ranked.append((doc_id, title, score))
 
     # Use the document ID to break ties deterministically.
@@ -311,31 +481,6 @@ def rerank_with_popularity(candidates, scores):
     for doc_id, title, score in ranked:
         results.append((str(doc_id), title))
     return results
-
-
-def merge_results(query_tf, scores):
-    """Combine body similarity and title/anchor term coverage in place."""
-    if not query_tf:
-        return []
-
-    # Scale each field to [0, 1] before applying the weights.
-    best_body = max(scores.values(), default=0.0)
-    if best_body > 0:
-        scale = BODY_WEIGHT / best_body
-        for doc_id in scores:
-            scores[doc_id] *= scale
-
-    # Counter keys are unique even when a word occurs twice in the query.
-    terms = query_tf.keys()
-    if title_index is not None and TITLE_WEIGHT > 0:
-        title_points = TITLE_WEIGHT / len(terms)
-        add_binary_scores(scores, terms, title_index, TITLE_INDEX_BASE_DIR, title_points)
-
-    if anchor_index is not None and ANCHOR_WEIGHT > 0:
-        anchor_points = ANCHOR_WEIGHT / len(terms)
-        add_binary_scores(scores, terms, anchor_index, ANCHOR_INDEX_BASE_DIR, anchor_points)
-
-    return top_results(scores)
 
 
 class MyFlaskApp(Flask):
@@ -376,12 +521,7 @@ def search():
     if body_index is None or not body_doc_norms or not id_to_title or NUM_DOCS <= 0:
         return jsonify({"error": "Load the search data before serving queries."}), 503
 
-    # Merge scores before selecting the top 100, so no field is cut off early.
-    scores = {}
-    if BODY_WEIGHT > 0:
-        scores = body_cosine_scores(query_tf)
-    candidates = merge_results(query_tf, scores)
-    res = rerank_with_popularity(candidates, scores)
+    res = ranked_search(query, query_tf)
     # END SOLUTION
     return jsonify(res)
 
