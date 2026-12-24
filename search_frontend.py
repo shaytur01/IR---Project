@@ -28,6 +28,7 @@ import re
 from nltk.corpus import stopwords
 import math
 import heapq
+import numpy as np
 from collections import Counter
 from contextlib import closing
 from struct import Struct
@@ -65,10 +66,15 @@ def tokenize(text):
     return tokens
 
 
-# Initial weights for experiments on queries_train.json.
-BODY_WEIGHT = 0.55
-TITLE_WEIGHT = 0.30
-ANCHOR_WEIGHT = 0.15
+# Stage 1: score all matching documents using text relevance.
+BODY_WEIGHT = 0.40
+TITLE_WEIGHT = 0.25
+ANCHOR_WEIGHT = 0.35
+
+# Stage 2: rerank only the top text matches returned by /search.
+# Set both to zero to reproduce text-only experiments.
+PR_WEIGHT = 0.10
+PV_WEIGHT = 0.10
 MAX_RESULTS = 100
 
 # Initialize once before starting Flask. IDs in these mappings are integers.
@@ -214,7 +220,7 @@ def body_cosine_scores(query_tf):
     return scores
 
 
-def top_results(scores):
+def heap_top_results(scores):
     """Keep at most 100 valid results, breaking score ties by smaller ID."""
     def valid_candidates():
         for doc_id, score in scores.items():
@@ -227,6 +233,83 @@ def top_results(scores):
         doc_id = -negative_id
         results.append((str(doc_id), id_to_title[doc_id]))
 
+    return results
+
+
+def top_results(scores):
+    """Select the best valid documents by score, then by smaller ID."""
+    k = MAX_RESULTS
+    count = len(scores)
+    if count <= k:
+        return heap_top_results(scores)
+
+    # The keys and values follow the same dictionary iteration order.
+    ids = np.fromiter(scores.keys(), dtype=np.int64, count=count)
+    values = np.fromiter(scores.values(), dtype=np.float64, count=count)
+
+    # Find the cutoff without sorting all candidates.
+    threshold = np.partition(values, count - k)[count - k]
+    if threshold <= 0:
+        selected = np.flatnonzero(values > 0)
+    else:
+        above = np.flatnonzero(values > threshold)
+        tied = np.flatnonzero(values == threshold)
+        remaining = k - len(above)
+
+        # At the cutoff, keep the smallest IDs among tied candidates.
+        if len(tied) > remaining:
+            positions = np.argpartition(ids[tied], remaining - 1)
+            tied = tied[positions[:remaining]]
+        selected = np.concatenate((above, tied))
+
+    # Sort only the selected results. A missing title may require backfilling.
+    order = np.lexsort((ids[selected], -values[selected]))
+    results = []
+    for position in selected[order]:
+        doc_id = int(ids[position])
+        if doc_id not in id_to_title:
+            return heap_top_results(scores)
+        results.append((str(doc_id), id_to_title[doc_id]))
+    return results
+
+
+def rerank_with_popularity(candidates, scores):
+    """Reorder the top text matches using log-scaled PageRank and pageviews."""
+    if not candidates or (PR_WEIGHT == 0 and PV_WEIGHT == 0):
+        return candidates
+
+    # Keep the text ranking when optional popularity data is unavailable.
+    if pagerank_scores is None or wid2pv is None:
+        return candidates
+
+    rows = []
+    for wiki_id, title in candidates:
+        doc_id = int(wiki_id)
+        relevance = scores[doc_id]
+        pr = math.log1p(pagerank_scores.get(doc_id, 0))
+        pv = math.log1p(wid2pv.get(doc_id, 0))
+        rows.append((doc_id, title, relevance, pr, pv))
+
+    # Normalize within the candidate set, exactly as in the experiment.
+    max_relevance = max(row[2] for row in rows) or 1
+    max_pr = max(row[3] for row in rows) or 1
+    max_pv = max(row[4] for row in rows) or 1
+    relevance_weight = 1 - PR_WEIGHT - PV_WEIGHT
+
+    ranked = []
+    for doc_id, title, relevance, pr, pv in rows:
+        score = (
+            relevance_weight * relevance / max_relevance
+            + PR_WEIGHT * pr / max_pr
+            + PV_WEIGHT * pv / max_pv
+        )
+        ranked.append((doc_id, title, score))
+
+    # Use the document ID to break ties deterministically.
+    ranked.sort(key=lambda row: (-row[2], row[0]))
+    results = []
+    for doc_id, title, score in ranked:
+        results.append((str(doc_id), title))
     return results
 
 
@@ -297,7 +380,8 @@ def search():
     scores = {}
     if BODY_WEIGHT > 0:
         scores = body_cosine_scores(query_tf)
-    res = merge_results(query_tf, scores)
+    candidates = merge_results(query_tf, scores)
+    res = rerank_with_popularity(candidates, scores)
     # END SOLUTION
     return jsonify(res)
 
